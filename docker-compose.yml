@@ -1,10 +1,83 @@
+x-app: &app
+  build: .
+  image: vectorflow-app
+  environment: &app-env
+    DATABASE_URL: postgresql://vectorflow:vectorflow@postgres:5432/vectorflow_db
+    KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+  volumes:
+    - uploads:/srv/storage/uploads
+
+x-after-setup: &after-setup
+  depends_on:
+    setup:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:16
-    container_name: vectorflow-postgres
     environment:
       POSTGRES_USER: vectorflow
       POSTGRES_PASSWORD: vectorflow
       POSTGRES_DB: vectorflow_db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vectorflow -d vectorflow_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # Containers use kafka:19092. Programs on your machine use localhost:9092.
+      KAFKA_LISTENERS: INTERNAL://:19092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "127.0.0.1:9092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 --list"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  setup:
+    <<: *app
+    command: python -m app.setup
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  api:
+    <<: [*app, *after-setup]
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  relay:
+    <<: [*app, *after-setup]
+    command: python -m worker.relay
+
+  # Add workers with: docker compose up --scale worker=4
+  worker:
+    <<: [*app, *after-setup]
+    command: python -m worker.worker
+
+volumes:
+  postgres:
+  uploads:
