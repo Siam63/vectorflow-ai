@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -98,3 +99,10 @@ def test_failed_document_can_be_retried(upload, client, db):
 
 def test_unknown_document_is_skipped():
     assert run(12345) is Outcome.SKIPPED
+
+
+def test_special_characters_survive_storage(upload, client):
+    value = "tab\there, back\\slash, \\N, quote ' and accents: é 漢 😀"
+    document_id = upload(json.dumps({"v": value}).encode(), "a.json")["id"]
+    assert run(document_id) is Outcome.COMPLETED
+    assert client.get(f"/documents/{document_id}/chunks").json()[0]["content"] == f"v: {value}"
