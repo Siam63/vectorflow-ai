@@ -6,11 +6,15 @@ Each run gets fresh tables and topics. All events are in Kafka before the worker
 start, and the clock runs from the first document picked up to the last one finished,
 so process startup is not counted. The files are generated, with a fixed seed.
 
+"Parsing only" is a control. It does the same extraction and chunking in the same number
+of processes, without Kafka or a database, and shows how far this machine can scale at all.
+
 This drops tables, so the name of the database in DATABASE_URL must end with _bench.
 """
 
 import argparse
 import json
+import multiprocessing
 import os
 import platform
 import random
@@ -103,6 +107,23 @@ def run_once(corpus: list[tuple[str, str, int]], workers: int) -> float:
             process.wait(30)
 
 
+def _parse(item: tuple[str, str, int]) -> int:
+    from worker.chunker import chunk_text
+    from worker.extractors import extract_text
+
+    return len(chunk_text(extract_text(item[0], item[1]), 1000, 150))
+
+
+def parsing_only(corpus: list[tuple[str, str, int]], processes: int) -> float:
+    """Returns documents per second."""
+    with multiprocessing.get_context("spawn").Pool(processes) as pool:
+        pool.map(_parse, corpus[: processes * 8], chunksize=1)  # imports are done after this
+        start = time.perf_counter()
+        for _ in pool.imap_unordered(_parse, corpus):
+            pass
+        return len(corpus) / (time.perf_counter() - start)
+
+
 def child(arguments: argparse.Namespace) -> None:
     corpus = [tuple(item) for item in json.loads(Path(arguments.corpus).read_text())]
     from app.messaging import create_topics
@@ -132,7 +153,8 @@ def main() -> None:
         listing = Path(folder) / "corpus.json"
         listing.write_text(json.dumps(corpus))
         print(f"{len(corpus)} documents, {megabytes:.1f} MB, {os.cpu_count()} CPU cores\n")
-        print("| Workers | Documents/s | Speedup |\n| --- | --- | --- |")
+        print("| Workers | Documents/s | Speedup | Parsing only | Speedup |")
+        print("| --- | --- | --- | --- | --- |")
         for workers in arguments.workers:
             rates = []
             for _ in range(arguments.repeat):
@@ -153,9 +175,22 @@ def main() -> None:
                 ).stdout
                 rates.append(len(corpus) / float(output.split()[-1]))
             rate = statistics.median(rates)
-            results.append({"workers": workers, "documents_per_second": round(rate, 2)})
+            control = statistics.median(
+                parsing_only(corpus, workers) for _ in range(arguments.repeat)
+            )
+            results.append(
+                {
+                    "workers": workers,
+                    "documents_per_second": round(rate, 2),
+                    "parsing_only_per_second": round(control, 2),
+                }
+            )
             speedup = rate / results[0]["documents_per_second"]
-            print(f"| {workers} | {rate:.1f} | {speedup:.1f}x |", flush=True)
+            ceiling = control / results[0]["parsing_only_per_second"]
+            print(
+                f"| {workers} | {rate:.1f} | {speedup:.1f}x | {control:.1f} | {ceiling:.1f}x |",
+                flush=True,
+            )
 
     if arguments.output:
         report = {

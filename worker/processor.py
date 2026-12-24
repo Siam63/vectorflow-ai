@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable
 from enum import Enum
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
@@ -41,6 +41,18 @@ def _claim(db: Session, document_id: int):
     return row
 
 
+def _copy_chunks(db: Session, document_id: int, chunks: list[str]) -> None:
+    # COPY sends every row in one stream, which costs far less than building INSERT statements.
+    # It uses the session's own connection, so it is part of the same transaction.
+    connection = db.connection().connection.driver_connection
+    with (
+        connection.cursor() as cursor,
+        cursor.copy("COPY chunks (document_id, position, content) FROM STDIN") as copy,
+    ):
+        for position, content in enumerate(chunks):
+            copy.write_row((document_id, position, content))
+
+
 def _save(db: Session, document_id: int, chunks: list[str]) -> bool:
     # Kafka can deliver an event twice, even to two workers at once. The row lock makes the
     # second one wait, and the status check makes it stop, so chunks are stored exactly once.
@@ -49,13 +61,7 @@ def _save(db: Session, document_id: int, chunks: list[str]) -> bool:
         db.rollback()
         return False
     db.execute(delete(Chunk).where(Chunk.document_id == document_id))
-    db.execute(
-        insert(Chunk),
-        [
-            {"document_id": document_id, "position": position, "content": content}
-            for position, content in enumerate(chunks)
-        ],
-    )
+    _copy_chunks(db, document_id, chunks)
     db.execute(
         update(Document)
         .where(Document.id == document_id)
@@ -95,8 +101,8 @@ def process_document(
             if claimed is None:
                 return Outcome.SKIPPED
             try:
-                text = extract_text(claimed.file_path, claimed.file_type)
-                chunks = chunk_text(text, settings.chunk_size, settings.chunk_overlap)
+                content = extract_text(claimed.file_path, claimed.file_type)
+                chunks = chunk_text(content, settings.chunk_size, settings.chunk_overlap)
                 saved = _save(db, document_id, chunks)
                 return Outcome.COMPLETED if saved else Outcome.SKIPPED
             except ExtractionError as error:
