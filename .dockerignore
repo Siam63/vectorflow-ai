@@ -1,0 +1,7 @@
+.git
+.idea
+.env
+.venv
+venv
+__pycache__
+storage/uploads/*
